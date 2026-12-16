@@ -63,6 +63,7 @@ class PGOPDTrainer(DistillationTrainer):
                 logits_to_keep=logits_to_keep + 1,
             ).logits[:, :-1, :]
             teacher_logp = selective_log_softmax(teacher_logits, completion_ids)
+            del teacher_logits
 
         # Reverse KL and stop-gradient advantage
         kl_penalty = student_logp - teacher_logp
