@@ -55,12 +55,14 @@ def smoke_test():
         modal.Secret.from_name("huggingface-secret"),
         modal.Secret.from_name("wandb-secret"),
     ],
-    timeout=10800,
+    timeout=14400,
 )
 def train_track_a(
-    max_steps: int = 100,
-    max_completion_length: int = 2048,
-    learning_rate: float = 5e-5,
+    max_steps: int = 80,
+    max_completion_length: int = 4096,
+    learning_rate: float = 2e-5,
+    save_steps: int = 20,
+    output_dir: str = "/vol/checkpoints/track_a_v2_1.7b_from_14b",
 ):
     import sys
 
@@ -68,9 +70,11 @@ def train_track_a(
     from src.train_track_a import run_track_a
 
     run_track_a(
+        output_dir=output_dir,
         max_steps=max_steps,
         max_completion_length=max_completion_length,
         learning_rate=learning_rate,
+        save_steps=save_steps,
     )
     vol.commit()
 
@@ -128,9 +132,11 @@ def main(
     n_samples: int = 4,
     enable_thinking: bool = True,
     limit: int = 0,
-    max_steps: int = 100,
-    max_completion_length: int = 2048,
-    learning_rate: float = 5e-5,
+    max_steps: int = 80,
+    max_completion_length: int = 4096,
+    learning_rate: float = 2e-5,
+    save_steps: int = 20,
+    output_dir: str = "/vol/checkpoints/track_a_v2_1.7b_from_14b",
     spawn: bool = False,
 ):
     if mode == "smoke":
@@ -141,6 +147,8 @@ def main(
                 max_steps=max_steps,
                 max_completion_length=max_completion_length,
                 learning_rate=learning_rate,
+                save_steps=save_steps,
+                output_dir=output_dir,
             )
             print(f"Spawned train_track_a (call_id={call.object_id}). Exiting local client.")
         else:
@@ -148,6 +156,8 @@ def main(
                 max_steps=max_steps,
                 max_completion_length=max_completion_length,
                 learning_rate=learning_rate,
+                save_steps=save_steps,
+                output_dir=output_dir,
             )
     elif mode == "eval":
         if spawn:
