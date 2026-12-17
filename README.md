@@ -58,19 +58,36 @@ the 12K rollout cap completely flipped the training dynamics — in the 2-step s
 
 ### the 32K eval showdown: AIME'24 `n=8` (`max_tokens=32768`, 240 rollouts each)
 
-once we gave both models a `32,768`-token eval budget (`max_model_len=36864`), the clipping wall vanished and `v3 step-30` broke 50% on AIME'24:
+once we gave the models a `32,768`-token eval budget (`max_model_len=36864`), the clipping wall vanished and `v3 step-30` broke 50% on AIME'24 — and even better, `v3 step-60` (which looked like a collapse at `32.9%` under the 16K cap) jumped straight to `50.0%` with `61.2%` boxed precision (closing ~40% of the 1.7B -> 14B precision gap!):
 
-| metric (`n=8`, 240 rollouts) | `Qwen3-1.7B` baseline | **track a v3 step-30** | **delta** |
-| :--- | :---: | :---: | :---: |
-| **`avg@8`** | `44.6%` (`107/240`) | **`50.4%` (`121/240`)** | **`+5.8 pts`** (+14 rollouts) |
-| **`pass@8`** | `76.7%` (`23/30`) | `76.7%` (`23/30`) | `0.0 pts` |
-| **`boxed_rate`** | `92.9%` (`223/240`) | `87.1%` (`209/240`) | `-5.8 pts` |
-| **acc given `\boxed{}`** | `48.0%` (`107/223`) | **`57.9%` (`121/209`)** | **`+9.9 pts`** |
-| `finished_thinking_rate` | `93.8%` | `89.2%` | `-4.6 pts` |
-| `clipped_ratio` | `7.5%` | `12.9%` | `+5.4 pts` |
-| `mean_completion_tokens` | `17,954` | `19,182` | `+1,228` |
+| run (`n=8`, 240 rollouts) | **`avg@8`** | `pass@8` | `boxed_rate` | **acc given `\boxed{}`** | `clipped_ratio` | `mean_tokens` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen3-1.7B` baseline | `44.6%` (`107/240`) | `76.7%` | `92.9%` | `48.0%` (`107/223`) | `7.5%` | `17,954` |
+| **track a v3 step-30** | **`50.4%`** (+5.8, `121/240`) | `76.7%` | `87.1%` | `57.9%` (+9.9) | `12.9%` | `19,182` |
+| **track a v3 step-60** | **`50.0%`** (+5.4, `120/240`) | `76.7%` | `81.7%` | **`61.2%`** (+13.2) | `18.3%` | `20,028` |
+| `Qwen3-14B` teacher | `80.0%` (`192/240`) | `90.0%` | `98.3%` | `81.4%` (`192/236`) | `1.7%` | `13,658` |
 
-30 steps of `PG-OPD` (just `960` on-policy rollouts with an `r=32` LoRA) pushed `Qwen3-1.7B` from **`44.6%` -> `50.4%` `avg@8`** on AIME'24 with a **+9.9 pt** jump in answer precision once it finishes thinking.
+so 30 steps of `PG-OPD` (just `960` on-policy rollouts with an `r=32` LoRA) pushed `Qwen3-1.7B` from **`44.6%` -> `50.4%` `avg@8`** on AIME'24, and by step 60 its answer precision when it finishes thinking climbed by **+13.2 pts** (`48.0%` -> `61.2%`).
+
+## 1-prompt opd: how much can you distill from a single problem?
+
+after seeing how fast `PG-OPD` moved the needle in just 10–30 steps, we wanted to test a slightly crazy question: what happens if you strip away the entire 4,000-prompt dataset and run `PG-OPD` on literally **one** math prompt?
+
+we set up `src/train_one_prompt.py` with the exact same 2x `A100-80GB` disaggregated `vllm_mode="server"` setup (`max_completion_length=12288`, eff. batch 32, `lr=2e-5`, fresh `r=32` LoRA on `Qwen/Qwen3-1.7B`), repeating a single calculus limit prompt for 30 steps (2h runtime):
+
+> `Evaluate the limit: $\lim_{x \to \infty} \sqrt{x} \left(\sqrt[3]{x+1} - \sqrt[3]{x-1}\right)$`
+
+during training, `pg_opd/reverse_kl` dropped smoothly down to `0.0888` and `clipped_ratio` fell all the way to `3.1%` (96.9% of rollouts finishing cleanly). then we evaluated `step-10`, `step-20`, and `step-30` on AIME'24 32K `n=8` (240 rollouts each):
+
+| run (`n=8`, 32K, 240 rollouts) | **`avg@8`** | `pass@8` | `boxed_rate` | **acc given `\boxed{}`** | `clipped_ratio` | `mean_tokens` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Qwen3-1.7B` baseline | `44.6%` (`107/240`) | `76.7%` | `92.9%` | `48.0%` (`107/223`) | `7.5%` | `17,954` |
+| **1-prompt step-10** | **`47.5%`** (+2.9, `114/240`) | `76.7%` | `87.5%` | `54.3%` (+6.3, `114/210`) | `12.5%` | `19,387` |
+| 1-prompt step-20 | `47.1%` (+2.5, `113/240`) | `73.3%` | `84.2%` | **`55.9%`** (+7.9, `113/202`) | `15.8%` | `19,692` |
+| 1-prompt step-30 | `46.7%` (+2.1, `112/240`) | `76.7%` | `85.8%` | `54.4%` (+6.4, `112/206`) | `14.2%` | `19,923` |
+| track a v3 step-30 (4K prompts) | `50.4%` (+5.8, `121/240`) | `76.7%` | `87.1%` | `57.9%` (+9.9) | `12.9%` | `19,182` |
+
+honestly this is super cool — a single calculus limit prompt beat the baseline at every checkpoint and recovered **half of the full 4,000-prompt Track A v3 gain** right at step 10 (`+2.9 pts` `avg@8`, `+6.3 pts` boxed precision), with the exact same behavioral fingerprint (`+1.4K–2.0K` thinking tokens, slightly lower `boxed_rate`, much higher precision when it finishes). after step 10 it basically plateaus as it saturates on that one prompt, which tells you something pretty neat: a big chunk of what `PG-OPD` transfers early on isn't prompt-specific math facts, it's general reasoning and self-verification habits from the `14B` teacher's token distribution, and then prompt diversity is what carries you past `50%`.
 
 ## repo layout & running it
 
@@ -80,6 +97,7 @@ judge-me-please/
 ├── src/
 │   ├── pg_opd_trainer.py   # PGOPDTrainer (sampled-token reverse KL + stop-grad advantage)
 │   ├── train_track_a.py    # track a v3: 2-GPU vllm_mode="server", 12K rollouts, 50/50 mix
+│   ├── train_one_prompt.py # standalone 1-prompt PG-OPD on the same 2-GPU server setup
 │   └── train_smoke.py      # legacy 20-step smoke test
 └── eval/
     ├── __init__.py
@@ -96,6 +114,19 @@ uv run modal run --detach modal_app.py \
   --learning-rate 2e-5 \
   --save-steps 10 \
   --output-dir /vol/checkpoints/track_a_v3_1.7b_from_14b \
+  --spawn
+```
+
+run the 1-prompt OPD experiment detached:
+
+```bash
+uv run modal run --detach modal_app.py \
+  --mode train_one_prompt \
+  --max-steps 30 \
+  --max-completion-length 12288 \
+  --learning-rate 2e-5 \
+  --save-steps 10 \
+  --output-dir /vol/checkpoints/one_prompt_1.7b_from_14b \
   --spawn
 ```
 
