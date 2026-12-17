@@ -17,10 +17,12 @@ env/
 .env
 .env.*
 
-# Logs / training artifacts
+# Logs / training & local eval artifacts
 wandb/
 outputs/
 checkpoints/
+evals_local/
+analysis_out/
 *.log
 
 # OS / Editor
