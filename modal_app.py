@@ -49,24 +49,27 @@ def smoke_test():
 
 @app.function(
     image=image,
-    gpu="A100-80GB",
+    gpu="A100-80GB:2",
     volumes={"/vol": vol},
     secrets=[
         modal.Secret.from_name("huggingface-secret"),
         modal.Secret.from_name("wandb-secret"),
     ],
-    timeout=14400,
+    timeout=6 * 3600,
+    retries=modal.Retries(max_retries=3, initial_delay=0.0),
+    single_use_containers=True,
 )
 def train_track_a(
-    max_steps: int = 80,
-    max_completion_length: int = 4096,
+    max_steps: int = 60,
+    max_completion_length: int = 12288,
     learning_rate: float = 2e-5,
-    save_steps: int = 20,
-    output_dir: str = "/vol/checkpoints/track_a_v2_1.7b_from_14b",
+    save_steps: int = 10,
+    output_dir: str = "/vol/checkpoints/track_a_v3_1.7b_from_14b",
 ):
     import sys
 
     sys.path.insert(0, "/root")
+    vol.reload()
     from src.train_track_a import run_track_a
 
     run_track_a(
@@ -75,6 +78,7 @@ def train_track_a(
         max_completion_length=max_completion_length,
         learning_rate=learning_rate,
         save_steps=save_steps,
+        on_save=vol.commit,
     )
     vol.commit()
 
@@ -87,7 +91,7 @@ def train_track_a(
         modal.Secret.from_name("huggingface-secret"),
         modal.Secret.from_name("wandb-secret"),
     ],
-    timeout=7200,
+    timeout=14400,
 )
 def eval_model(
     model_name: str,
@@ -132,11 +136,11 @@ def main(
     n_samples: int = 4,
     enable_thinking: bool = True,
     limit: int = 0,
-    max_steps: int = 80,
-    max_completion_length: int = 4096,
+    max_steps: int = 60,
+    max_completion_length: int = 12288,
     learning_rate: float = 2e-5,
-    save_steps: int = 20,
-    output_dir: str = "/vol/checkpoints/track_a_v2_1.7b_from_14b",
+    save_steps: int = 10,
+    output_dir: str = "/vol/checkpoints/track_a_v3_1.7b_from_14b",
     spawn: bool = False,
 ):
     if mode == "smoke":
