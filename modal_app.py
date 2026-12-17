@@ -85,6 +85,44 @@ def train_track_a(
 
 @app.function(
     image=image,
+    gpu="A100-80GB:2",
+    volumes={"/vol": vol},
+    secrets=[
+        modal.Secret.from_name("huggingface-secret"),
+        modal.Secret.from_name("wandb-secret"),
+    ],
+    timeout=6 * 3600,
+    retries=modal.Retries(max_retries=3, initial_delay=0.0),
+    single_use_containers=True,
+)
+def train_one_prompt(
+    max_steps: int = 30,
+    max_completion_length: int = 12288,
+    learning_rate: float = 2e-5,
+    save_steps: int = 10,
+    output_dir: str = "/vol/checkpoints/one_prompt_1.7b_from_14b",
+    prompt_text: str = "",
+):
+    import sys
+
+    sys.path.insert(0, "/root")
+    vol.reload()
+    from src.train_one_prompt import run_one_prompt
+
+    run_one_prompt(
+        output_dir=output_dir,
+        prompt_text=prompt_text or None,
+        max_steps=max_steps,
+        max_completion_length=max_completion_length,
+        learning_rate=learning_rate,
+        save_steps=save_steps,
+        on_save=vol.commit,
+    )
+    vol.commit()
+
+
+@app.function(
+    image=image,
     gpu="A100-80GB",
     volumes={"/vol": vol},
     secrets=[
@@ -142,6 +180,7 @@ def main(
     save_steps: int = 10,
     output_dir: str = "/vol/checkpoints/track_a_v3_1.7b_from_14b",
     spawn: bool = False,
+    prompt_text: str = "",
 ):
     if mode == "smoke":
         smoke_test.remote()
@@ -212,3 +251,41 @@ def main(
         )
         print("Student (1.7B):", f_student.get())
         print("Teacher (14B):", f_teacher.get())
+    elif mode == "train_one_prompt":
+        import sys
+
+        has_max_steps_flag = any(
+            arg == "--max-steps" or arg.startswith("--max-steps=")
+            for arg in sys.argv
+        )
+        has_output_dir_flag = any(
+            arg == "--output-dir" or arg.startswith("--output-dir=")
+            for arg in sys.argv
+        )
+        op_max_steps = max_steps if has_max_steps_flag else 30
+        op_output_dir = (
+            output_dir
+            if has_output_dir_flag
+            else "/vol/checkpoints/one_prompt_1.7b_from_14b"
+        )
+        if spawn:
+            call = train_one_prompt.spawn(
+                max_steps=op_max_steps,
+                max_completion_length=max_completion_length,
+                learning_rate=learning_rate,
+                save_steps=save_steps,
+                output_dir=op_output_dir,
+                prompt_text=prompt_text,
+            )
+            print(
+                f"Spawned train_one_prompt (call_id={call.object_id}). Exiting local client."
+            )
+        else:
+            train_one_prompt.remote(
+                max_steps=op_max_steps,
+                max_completion_length=max_completion_length,
+                learning_rate=learning_rate,
+                save_steps=save_steps,
+                output_dir=op_output_dir,
+                prompt_text=prompt_text,
+            )
