@@ -4,11 +4,13 @@ distilling competition-math reasoning from `Qwen/Qwen3-14B` into `Qwen/Qwen3-1.7
 
 the short version: 30 steps of `PG-OPD` (960 on-policy rollouts, `r=32` LoRA, ~2h on 2x `A100-80GB`, ~\$12 of training compute) pushed `Qwen3-1.7B` from **`44.6%` to `50.4%` `avg@8`** on AIME'24 at 32K (`107/240` to `121/240`, `+5.83 pts`, paired bootstrap `p = 0.0484`), cut wrong boxed answers from `116` down to `88` (and down to `76` by step 60), and cost **\$97.06** total across all 37 Modal apps (every dead end, training run, and 16K/32K eval combined).
 
-this README is the full lab notebook, including all the infra traps, early `v1`/`v2` runs, qualitative trace audits, paired bootstrap numbers, and exact Modal billing that didn't fit into the shorter blog post.
+this README is the full lab notebook behind the [blog post](https://jayshukla.bearblog.dev/judge-me-please-on-policy-distillation/), including all the infra traps, early `v1`/`v2` runs, qualitative trace audits, paired bootstrap numbers, and exact Modal billing that didn't fit into the shorter writeup.
+
+> **quick glossary:** **AIME'24** is a 30-problem high-school competition math exam (integer answers 0 to 999). **avg@8** means sampling 8 independent attempts per problem (240 rollouts total) and averaging accuracy across all 240. **LoRA** means freezing the 1.7B base weights and only training small low-rank adapter matrices (~140 MB).
 
 ## how PG-OPD works here
 
-so basically instead of doing offline SFT on static teacher outputs (where the student never sees its own mistakes and spirals once off-distribution) or sparse outcome RL (where you get 1 pass/fail bit after 10,000 tokens of scratchpad), we let the student sample its own `<think>...</think>` traces via `vLLM`, have the frozen `14B` teacher score the exact tokens the student just sampled, and use the per-token reverse KL as a dense stop-gradient advantage:
+so basically instead of doing offline SFT on static teacher outputs (where the student never sees its own mistakes and spirals once off-distribution) or sparse outcome RL (where you get 1 pass/fail bit after 10,000 tokens of scratchpad), i let the student sample its own `<think>...</think>` traces via `vLLM`, have the frozen `14B` teacher score the exact tokens the student just sampled, and use the per-token reverse KL as a dense stop-gradient advantage:
 
 $$A_t = -\big(\log \pi_\theta(y_t \mid x, y_{<t}) - \log \pi_{\text{teacher}}(y_t \mid x, y_{<t})\big).\text{detach()}$$
 
@@ -20,18 +22,18 @@ this lives in [`src/pg_opd_trainer.py`](src/pg_opd_trainer.py) as `PGOPDTrainer`
 2. **negative raw loss on W&B:** because $\log \pi_\theta < 0$ and $-A_t = \text{KL}_t > 0$, raw `loss` logs as negative (`-0.7` to `-3.5`). ignore raw `loss` and watch **`pg_opd/reverse_kl`** (positive, should trend smoothly down).
 3. **no verifier required during training:** the only supervision signal is the `14B` teacher's token distribution on the student's own rollouts.
 
-## every engineering trap we hit (and how we fixed it)
+## every engineering trap i hit (and how i fixed it)
 
 getting a clean training and eval loop took a bunch of detours, so keeping the complete list here so nobody has to step on the same rakes:
 
-- **Base-vs-Instruct chat-template collapse:** our first smoke test (`src/train_smoke.py`, `Qwen3-1.7B-Base` learning from `Qwen3-4B`) hit a chat-template mismatch and immediately collapsed into 2-token premature `EOS` outputs. both student and teacher must be post-trained Qwen3 models running in native thinking mode (`enable_thinking=True`).
+- **Base-vs-Instruct chat-template collapse:** my first smoke test (`src/train_smoke.py`, `Qwen3-1.7B-Base` learning from `Qwen3-4B`) hit a chat-template mismatch and immediately collapsed into 2-token premature `EOS` outputs. both student and teacher must be post-trained Qwen3 models running in native thinking mode (`enable_thinking=True`).
 - **turning thinking off broke the benchmark:** `enable_thinking=False` sounded tempting for speed, except it crashed both `Qwen3-4B` and `Qwen3-14B` down to ~18 to 19% on AIME and saturated `MATH-500` (~82 to 84%), leaving no teacher-student gap to distill from.
 - **`Qwen3-4B` from `Qwen3-14B` had almost no gap:** post-trained `Qwen3-4B` in thinking mode is already distilled close to `14B` (~2 to 6 pts apart on AIME, right inside 30-problem sampling noise). dropping the student to `Qwen/Qwen3-1.7B` opened a clean `+30 pt` gap at 16K (`36.7%` vs `66.7%`) and `+35.4 pts` at 32K (`44.6%` vs `80.0%`).
-- **Qwen3 thinking-mode sampler & grading asymmetry:** greedy decoding (`temperature=0.0`) causes repetition loops under `enable_thinking=True`, so both training and eval use Qwen3's recommended sampler (`temperature=0.6`, `top_p=0.95`, `top_k=20`). during training we keep `<think>...</think>` intact (stripping it breaks teacher conditioning on $y_{<t}$), while at eval time `strip_thinking()` in [`eval/eval_math.py`](eval/eval_math.py) removes everything up to `</think>` before `math-verify` grades the final response (`try_extract_without_anchor=False`) so draft `\boxed{}` attempts inside the scratchpad never pollute scoring.
+- **Qwen3 thinking-mode sampler & grading asymmetry:** greedy decoding (`temperature=0.0`) causes repetition loops under `enable_thinking=True`, so both training and eval use Qwen3's recommended sampler (`temperature=0.6`, `top_p=0.95`, `top_k=20`). during training i keep `<think>...</think>` intact (stripping it breaks teacher conditioning on $y_{<t}$), while at eval time `strip_thinking()` in [`eval/eval_math.py`](eval/eval_math.py) removes everything up to `</think>` before `math-verify` grades the final response (`try_extract_without_anchor=False`) so draft `\boxed{}` attempts inside the scratchpad never pollute scoring.
 - **`transformers>=5.x` dropped `warmup_ratio`:** computed `warmup_steps = max(1, int(0.1 * max_steps))` directly.
 - **FP32 teacher OOM:** passing a model name string can quietly load `14B` in FP32, so both student and teacher are explicitly loaded via `AutoModelForCausalLM.from_pretrained(..., torch_dtype=torch.bfloat16)` before constructing `PGOPDTrainer`.
 - **HuggingFace MATH dataset traps:** `DigitalLearningGmbH/MATH-lighteval` returned HTTP 404, `hendrycks/competition_math` returned HTTP 401 (gated), and `qwedsacf/competition_math` merges train+test into one split (risking `MATH-500` leakage). fixed by loading `EleutherAI/hendrycks_math` official `split="train"` across all 7 subjects (`algebra`, `counting_and_probability`, `geometry`, `intermediate_algebra`, `number_theory`, `prealgebra`, `precalculus`, 7,500 train rows total) filtered to Levels 3 to 5, giving zero `MATH-500` overlap.
-- **Modal `--detach` laptop-sleep cancellation:** our very first Track A v1 run called `train_track_a.remote(...)` synchronously under `modal run --detach`; ~2 minutes after closing the laptop, Modal killed the container at step 27 with zero checkpoints saved (`save_steps=50`). fixed by adding `--spawn` in [`modal_app.py`](modal_app.py) so `local_entrypoint` spawns the remote job, prints `call_id`, and exits in ~15 seconds with zero local client attached, alongside `VolumeCommitCallback` on every `save_steps`, `retries=modal.Retries(max_retries=3)`, `single_use_containers=True`, `vol.reload()`, and `get_last_checkpoint` auto-resume.
+- **Modal `--detach` laptop-sleep cancellation:** my very first Track A v1 run called `train_track_a.remote(...)` synchronously under `modal run --detach`; ~2 minutes after closing the laptop, Modal killed the container at step 27 with zero checkpoints saved (`save_steps=50`). fixed by adding `--spawn` in [`modal_app.py`](modal_app.py) so `local_entrypoint` spawns the remote job, prints `call_id`, and exits in ~15 seconds with zero local client attached, alongside `VolumeCommitCallback` on every `save_steps`, `retries=modal.Retries(max_retries=3)`, `single_use_containers=True`, `vol.reload()`, and `get_last_checkpoint` auto-resume.
 - **2-GPU CUDA device isolation (`vllm_mode="server"`):** in [`src/train_track_a.py`](src/train_track_a.py) and [`src/train_one_prompt.py`](src/train_one_prompt.py), `trl vllm-serve` is spawned first with `CUDA_VISIBLE_DEVICES=0`, and `os.environ["CUDA_VISIBLE_DEVICES"] = "1"` is set in the parent process **before** importing `torch`, `transformers`, `peft`, or `trl` (asserting `torch.cuda.device_count() == 1`).
 - **eval defaults & timeouts:** bumped `eval_model` timeout from `2h` to `4h` for `Qwen3-14B` at 32K `n=8` (which took 1h 54m), and note that `modal_app.py` defaults (`benchmark="aime"`, `n_samples=4`, `max_tokens=24576`) differ from `eval_math.py`, so always pass `--benchmark`, `--n-samples`, `--max-tokens`, and `--max-model-len` explicitly.
 
@@ -41,7 +43,7 @@ getting a clean training and eval loop took a bunch of detours, so keeping the c
 
 - **setup:** colocated vLLM (`0.25`), 4,000 shuffled prompts from `agentica-org/DeepScaleR-Preview-Dataset` (AIME 1984 to 2023, AMC, Omni-MATH, zero AIME'24/25 overlap), LoRA `r=32, lora_alpha=64` on all attention + MLP projections, eff. batch `32` (`4 x 8`), `lr=5e-5`, `max_completion_length=2048`.
 - **training:** 62m 48s (~37.7s/step), `pg_opd/reverse_kl` dropped ~61% (`0.2229` down to `0.0874`, low `0.0822` at step 99), `grad_norm` `2.47` down to `1.25`, zero premature `EOS`, **but `completions/clipped_ratio` sat at `94 to 100%`**.
-- **what happened:** we were coaching a sprinter on their first 20 meters without ever letting them practice closing `</think>` and writing `\boxed{}`. on AIME'24 `n=2` at 16K, headline `avg@2` looked flat at step 50 (`36.7%`) and dipped at step 100 (`33.3%`), even though accuracy *given `\boxed{}`* jumped from `81.5%` to `88.0%` (`+6.5 pts`).
+- **what happened:** i was coaching a sprinter on their first 20 meters without ever letting them practice closing `</think>` and writing `\boxed{}`. on AIME'24 `n=2` at 16K, headline `avg@2` looked flat at step 50 (`36.7%`) and dipped at step 100 (`33.3%`), even though accuracy *given `\boxed{}`* jumped from `81.5%` to `88.0%` (`+6.5 pts`).
 
 ### track a v2: 4,096-token rollouts + 50/50 DeepScaleR & MATH L3-5 mix (1x `A100-80GB`, 80 steps, \$5.41)
 
@@ -81,7 +83,7 @@ getting a clean training and eval loop took a bunch of detours, so keeping the c
 | v3 step-40 | `37.1%` (+0.4) | `60.0%` | `42.9%` | `86.4%` (+11.8) | `57.1%` | `13,655` |
 | v3 step-60 | `32.9%` (-3.8) | `63.3%` | `38.8%` | `84.9%` (+10.3) | `61.3%` | `14,024` |
 
-at 16K, `v3 step-60` looked like a `-3.8 pt` collapse, except `61.3%` of its rollouts were getting cut off mid-thought. once we lifted the eval budget to `32,768` tokens (`max_model_len=36864`), clipping fell to `7.5 to 18.3%` and step-60 flipped straight to `50.0%` (`61.2%` boxed precision):
+at 16K, `v3 step-60` looked like a `-3.8 pt` collapse, except `61.3%` of its rollouts were getting cut off mid-thought. once i lifted the eval budget to `32,768` tokens (`max_model_len=36864`), clipping fell to `7.5 to 18.3%` and step-60 flipped straight to `50.0%` (`61.2%` boxed precision):
 
 ![Eval ceiling reversal between 16K and 32K max tokens on AIME'24](docs/blog_assets/fig1_16k_vs_32k_reversal.png)
 
@@ -220,3 +222,11 @@ mkdir -p ./evals_local
 uv run modal volume get opd-cache evals ./evals_local
 uv run --with numpy --with matplotlib python analysis/analyze_evals.py --eval-dir evals_local/evals
 ```
+
+## what's next & links
+
+next up for part 2 is testing hybrid `PG-OPD + GRPO` (mixing dense teacher token supervision with sparse outcome rewards) to see if i can push `pass@8` past `76.7%` and keep rollout length under control when the student gets stuck.
+
+- blog post: [jayshukla.bearblog.dev/judge-me-please-on-policy-distillation](https://jayshukla.bearblog.dev/judge-me-please-on-policy-distillation/)
+- github: [jaxhaxmax](https://github.com/jaxhaxmax)
+- x / twitter: [@\_jazhaz\_](https://x.com/_jazhaz_)
